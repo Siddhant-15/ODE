@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react"
+import { useCallback, useEffect, useRef, useState } from "react"
 import { useNavigate } from "react-router-dom"
 import { FileText, ShieldCheck, Users, History } from "lucide-react"
 import { useAuth } from "./AuthContext"
@@ -15,56 +15,76 @@ function useGoogleButton(containerRef, onCredential) {
   const handler = useRef(onCredential)
   handler.current = onCredential
   const [state, setState] = useState(GOOGLE_CLIENT_ID ? "loading" : "unconfigured")
+  const [attempt, setAttempt] = useState(0)
+  const retry = useCallback(() => {
+    if (!GOOGLE_CLIENT_ID) return
+    setState("loading")
+    setAttempt((n) => n + 1)
+  }, [])
 
   useEffect(() => {
     if (!GOOGLE_CLIENT_ID) return
+    let cancelled = false
+    let blockedTimer = null
     let tries = 0
+    const setup = async () => {
+      let nonce = ""
+      try {
+        const r = await fetch(`${API_BASE_URL}/auth/nonce`, { method: "POST" })
+        if (!r.ok) throw new Error("Nonce request failed")
+        const data = await r.json()
+        if (typeof data?.nonce !== "string" || !data.nonce.trim()) {
+          throw new Error("Invalid nonce response")
+        }
+        nonce = data.nonce.trim()
+      } catch (_) {
+        if (!cancelled) setState("nonce_failed")
+        return
+      }
+
+      if (cancelled || !containerRef.current || !window.google || !window.google.accounts) return
+
+      window.google.accounts.id.initialize({
+        client_id: GOOGLE_CLIENT_ID,
+        nonce,
+        callback: (response) => response.credential && Promise.resolve(handler.current(response.credential)).finally(() => setup()), // a nonce is single-use: get a fresh one
+      })
+
+      window.google.accounts.id.renderButton(containerRef.current, {
+        type: "standard",
+        theme: "filled_black",
+        size: "large",
+        shape: "rectangular",
+        text: "continue_with",
+        width: 280,
+      })
+      setState("ready")
+      if (blockedTimer) clearTimeout(blockedTimer)
+      blockedTimer = setTimeout(() => {
+        if (!cancelled && containerRef.current && containerRef.current.children.length === 0) {
+          setState("blocked")
+        }
+      }, 1500)
+    }
+
     const timer = setInterval(() => {
       tries += 1
       if (window.google && window.google.accounts && containerRef.current) {
         clearInterval(timer)
-        // Replay protection: ask the backend for a single-use nonce and have Google embed it in the ID token. If the request fails the
-        // button still works (the backend decides whether a missing nonce is acceptable: GOOGLE_NONCE).
-        const setup = async () => {
-          let nonce
-          try {
-            const r = await fetch(`${API_BASE_URL}/auth/nonce`, { method: "POST" })
-            if (r.ok) nonce = (await r.json()).nonce
-          } catch (_) { /* proceed without */ }
-
-          if (!containerRef.current) return
-
-          window.google.accounts.id.initialize({
-            client_id: GOOGLE_CLIENT_ID,
-            ...(nonce ? { nonce } : {}),
-            callback: (response) => response.credential && Promise.resolve(handler.current(response.credential)).finally(() => setup()), // a nonce is single-use: get a fresh one
-          })
-
-          window.google.accounts.id.renderButton(containerRef.current, {
-            type: "standard",
-            theme: "filled_black",
-            size: "large",
-            shape: "rectangular",
-            text: "continue_with",
-            width: 280,
-          })
-          setState("ready")
-          setTimeout(() => {
-            if (containerRef.current && containerRef.current.children.length === 0) {
-              setState("blocked")
-            }
-          }, 1500)
-        }
         setup()
       } else if (tries > 100) {
         clearInterval(timer)
-        setState("failed")
+        if (!cancelled) setState("failed")
       }
     }, 100)
-    return () => clearInterval(timer)
-  }, [containerRef])
+    return () => {
+      cancelled = true
+      clearInterval(timer)
+      if (blockedTimer) clearTimeout(blockedTimer)
+    }
+  }, [containerRef, attempt])
 
-  return state
+  return { state, retry }
 }
 
 export default function LoginPage() {
@@ -78,7 +98,7 @@ export default function LoginPage() {
     if (user) navigate("/", { replace: true })
   }, [user, navigate])
 
-  const state = useGoogleButton(buttonRef, async (credential) => {
+  const { state, retry } = useGoogleButton(buttonRef, async (credential) => {
     try {
       setSubmitting(true)
       setError("")
@@ -103,6 +123,15 @@ export default function LoginPage() {
         <div className={styles.buttonSlot}>
           {state === "loading" && <div className="spinner" aria-label="Loading sign-in" />}
           <div ref={buttonRef} className={styles.google} hidden={state !== "ready"} />
+          {state === "nonce_failed" && (
+            <div className={styles.notice} role="alert">
+              Couldn’t prepare secure sign-in right now.{" "}
+              <button type="button" className={styles.link} onClick={retry}>
+                Try again
+              </button>
+              .
+            </div>
+          )}
           {state === "failed" && (
             <div className={styles.notice} role="alert">
               Google sign-in couldn’t load. Check your connection or ad blocker, then{" "}

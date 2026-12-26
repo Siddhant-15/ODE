@@ -29,7 +29,7 @@ test("production entry point refuses to start with a placeholder JWT_SECRET (rea
   const run = (env) => spawnSync(process.execPath, ["src/server.js"], { cwd: require("node:path").join(__dirname, ".."), env: { PATH: process.env.PATH, NODE_ENV: "production", ...env }, timeout: 15000, encoding: "utf8" })
   const bad = run({ JWT_SECRET: "change-me", CLIENT_ORIGIN: "https://app.example.com", MONGO_URI: "mongodb://127.0.0.1:1/x" })
   assert.equal(bad.status, 1); assert.match(bad.stderr, /Refusing to start in production: JWT_SECRET/)
-  const nocors = run({ JWT_SECRET: "q".repeat(48), MONGO_URI: "mongodb://127.0.0.1:1/x" })
+  const nocors = run({ JWT_SECRET: "q".repeat(48), CLIENT_ORIGIN: "", MONGO_URI: "mongodb://127.0.0.1:1/x" })
   assert.equal(nocors.status, 1); assert.match(nocors.stderr, /CLIENT_ORIGIN/)
 })
 
