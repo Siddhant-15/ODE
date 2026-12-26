@@ -30,6 +30,7 @@ test("observability with real MongoDB, Redis and backend processes", { timeout: 
   const cl = new Cluster()
   t.after(() => cl.stop())
   await cl.startMongo(); await cl.startRedis(); await cl.connectModels()
+  await cl.M.Version.collection.createIndex({ documentId: 1, versionNumber: 1 }, { unique: true, name: "documentId_1_versionNumber_1" })
   await cl.startInstance(0)
   const { Document } = cl.M
   const owner = await cl.newUser("obs-owner"), editor = await cl.newUser("obs-editor")

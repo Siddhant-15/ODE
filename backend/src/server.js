@@ -184,14 +184,13 @@ async function startServer({ port = process.env.PORT || 3000 } = {}) {
     log.warn("redis.not_configured", { note: "single-instance mode: do not run more than one backend instance without REDIS_URL or REDIS_SENTINELS" })
   }
 
-  // Revision numbers must be unique per document; warn loudly if the migration has not been applied.
+  // Revision numbers must be unique per document; inspect read-only and warn if missing.
   try {
     const Version = require("./models/Version")
-    await Version.init().catch(() => { })
     const idx = await Version.collection.indexes()
     const ok = idx.some((i) => i.unique && i.key && i.key.documentId === 1 && i.key.versionNumber === 1)
     metrics.set("version_unique_index", ok ? 1 : 0)
-    if (!ok) log.warn("version.unique_index_missing", { fix: "run: node scripts/migrate-version-index.js --apply" })
+    if (!ok) log.warn("version.unique_index_missing", { note: "controlled revision-index migration is required before creating the unique index" })
   } catch (err) {
     log.warn("version.index_check_failed", { error: err })
   }

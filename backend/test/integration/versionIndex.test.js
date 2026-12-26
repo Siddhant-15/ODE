@@ -25,7 +25,7 @@ test("revision-number integrity on a real MongoDB", { timeout: 120000 }, async (
   const out = (m) => quiet.push(m)
 
   await t.test("the schema builds a unique (documentId, versionNumber) index and the database enforces it", async () => {
-    await Version.init()
+    await versions.createIndex({ documentId: 1, versionNumber: 1 }, { unique: true, name: INDEX_NAME })
     const idx = (await versions.indexes()).find((i) => i.name === INDEX_NAME)
     assert.ok(idx && idx.unique)
     const d = await mk()

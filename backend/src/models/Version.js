@@ -32,7 +32,7 @@ const VersionSchema = new mongoose.Schema(
     wordCount: { type: Number, default: 0, immutable: true },
     charCount: { type: Number, default: 0, immutable: true },
   },
-  { timestamps: { createdAt: true, updatedAt: false } }
+  { timestamps: { createdAt: true, updatedAt: false }, autoIndex: false }
 )
 
 // UNIQUE per document. Databases written by Phase 1 code may contain duplicate numbers (the old counter

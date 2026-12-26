@@ -45,6 +45,7 @@ test("three-member MongoDB replica set under two backend instances", { timeout: 
   cl.useMongoUri(rs.uri(dbName))
   await cl.startRedis()
   await cl.connectModels()
+  await cl.M.Version.collection.createIndex({ documentId: 1, versionNumber: 1 }, { unique: true, name: "documentId_1_versionNumber_1" })
   await cl.startInstance(0, { CLUSTER_LOG_LEVEL: "warn" })
   await cl.startInstance(1, { CLUSTER_LOG_LEVEL: "warn" })
   const { Document, Version } = cl.M

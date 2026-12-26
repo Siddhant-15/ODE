@@ -70,6 +70,7 @@ function run() {
         const name = "ode_test_" + Date.now()
         await mongoose.connect(uri.replace(/\/?$/, "/") + name, { serverSelectionTimeoutMS: 15000 })
         await Promise.all([User, Document, Version, Comment, CollabUpdate].map((m) => m.init()))
+        await Version.collection.createIndex({ documentId: 1, versionNumber: 1 }, { unique: true, name: "documentId_1_versionNumber_1" })
       }
       current = createHttpServer({ limits: { global: { limit: 1e6 }, write: { limit: 1e6 }, share: { limit: 1e6 }, create: { limit: 1e6 }, export: { limit: 1e6 } } })
       await new Promise((r) => current.server.listen(0, r))
