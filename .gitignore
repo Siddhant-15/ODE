@@ -90,3 +90,35 @@ ODE_PHASE22_LEARNING_PROGRESS.md
 
 *.docx
 *.pdf
+
+cat >> .gitignore <<'EOF'
+
+# Exclude development and verification folders
+/qa/
+/renderer/
+/evidence/
+/docs/
+/deploy/
+
+# Exclude generated Word and PDF documents
+*.docx
+*.pdf
+
+# Keep only essential root-level Markdown files
+/*.md
+!/README.md
+!/CHANGELOG.md
+
+# Local AI workspace files
+.claude/
+.codex/
+.cursor/
+CLAUDE.md
+CLAUDE.local.md
+CLAUDE_*.md
+claude*.md
+**/CLAUDE.md
+**/CLAUDE.local.md
+**/CLAUDE_*.md
+**/claude*.md
+EOF
