@@ -7,43 +7,49 @@ const assert = require("node:assert/strict")
 const http = require("node:http")
 const mongoose = require("mongoose")
 
-const vercelHandler = require("../api/index.js")
-const { createVercelHandler, getApp } = vercelHandler
+const vercelServer = require("../api/index.js")
+const { createVercelServer, app: exportedApp, io: exportedIo } = vercelServer
 const connectDB = require("../src/config/db")
 const { resetConnectionCache } = connectDB
 
-function serveOnce(handler) {
+function serveOnce(server) {
   return new Promise((resolve) => {
-    const server = http.createServer(handler)
     server.listen(0, "127.0.0.1", () => {
       const { port } = server.address()
       resolve({
         url: `http://127.0.0.1:${port}`,
-        close: () => new Promise((r) => server.close(() => r())),
+        close: () =>
+          new Promise((r) => {
+            server.closeAllConnections && server.closeAllConnections()
+            server.close(() => r())
+          }),
       })
     })
   })
 }
 
-test("api/index.js exports a handler function and does not start Socket.IO", () => {
-  assert.equal(typeof vercelHandler, "function")
-  assert.equal(typeof createVercelHandler, "function")
-  const app = getApp()
-  assert.equal(app.get("io"), undefined)
+test("api/index.js exports a Node http.Server with Express app and Socket.IO attached", () => {
+  assert.ok(vercelServer instanceof http.Server)
+  assert.equal(typeof createVercelServer, "function")
+  assert.ok(exportedApp)
+  assert.ok(exportedIo)
+  assert.strictEqual(exportedApp.get("io"), exportedIo)
 })
 
-test("getApp reuses the same Express application instance across calls", () => {
-  assert.strictEqual(getApp(), getApp())
-})
-
-test("/health works without connecting to MongoDB", async () => {
+test("/health works without connecting to MongoDB or Redis", async () => {
   let dbCalls = 0
-  const handler = createVercelHandler({
+  let redisCalls = 0
+  const { server } = createVercelServer({
     dbConnect: async () => {
       dbCalls += 1
     },
+    initCoordination: async () => {
+      redisCalls += 1
+      return { enabled: false }
+    },
+    requireRedis: false,
   })
-  const { url, close } = await serveOnce(handler)
+  const { url, close } = await serveOnce(server)
   try {
     const res = await fetch(`${url}/health`)
     const body = await res.json()
@@ -51,19 +57,26 @@ test("/health works without connecting to MongoDB", async () => {
     assert.equal(body.ok, true)
     assert.equal(typeof body.uptimeSec, "number")
     assert.equal(dbCalls, 0)
+    assert.equal(redisCalls, 0)
   } finally {
     await close()
   }
 })
 
-test("OPTIONS preflight returns CORS headers for allowed origin without connecting to MongoDB", async () => {
+test("OPTIONS preflight returns CORS headers for allowed origin without connecting to MongoDB or Redis", async () => {
   let dbCalls = 0
-  const handler = createVercelHandler({
+  let redisCalls = 0
+  const { server } = createVercelServer({
     dbConnect: async () => {
       dbCalls += 1
     },
+    initCoordination: async () => {
+      redisCalls += 1
+      return { enabled: false }
+    },
+    requireRedis: false,
   })
-  const { url, close } = await serveOnce(handler)
+  const { url, close } = await serveOnce(server)
   try {
     const res = await fetch(`${url}/auth/refresh`, {
       method: "OPTIONS",
@@ -77,18 +90,21 @@ test("OPTIONS preflight returns CORS headers for allowed origin without connecti
     assert.equal(res.headers.get("access-control-allow-origin"), "https://frontend-ten-taupe-51.vercel.app")
     assert.equal(res.headers.get("access-control-allow-credentials"), "true")
     assert.equal(dbCalls, 0)
+    assert.equal(redisCalls, 0)
   } finally {
     await close()
   }
 })
 
-test("DB connection failure returns controlled 503 without exiting or leaking secrets", async () => {
-  const handler = createVercelHandler({
+test("DB initialization failure returns controlled 503 without exiting or leaking secrets", async () => {
+  const { server } = createVercelServer({
     dbConnect: async () => {
       throw new Error("mongodb+srv://secret-user:secret-pass@cluster.example.net/db failed")
     },
+    initCoordination: async () => ({ enabled: false }),
+    requireRedis: false,
   })
-  const { url, close } = await serveOnce(handler)
+  const { url, close } = await serveOnce(server)
   try {
     const res = await fetch(`${url}/auth/refresh`, {
       method: "POST",
@@ -105,15 +121,55 @@ test("DB connection failure returns controlled 503 without exiting or leaking se
   }
 })
 
-test("auth route works through Vercel handler when DB is connected", async () => {
-  const handler = createVercelHandler({
-    dbConnect: async () => mongoose.connection,
+test("fails closed with 503 when requireRedis is true and Redis is not configured", async () => {
+  let dbCalls = 0
+  const { server } = createVercelServer({
+    dbConnect: async () => {
+      dbCalls += 1
+    },
+    initCoordination: async () => ({ enabled: false }),
+    requireRedis: true,
+    env: {},
   })
-  const { url, close } = await serveOnce(handler)
+  const { url, close } = await serveOnce(server)
   try {
-    // Missing X-ODE-CSRF header -> controlled 403
-    const res = await fetch(`${url}/auth/refresh`, { method: "POST" })
-    assert.equal(res.status, 403)
+    const res = await fetch(`${url}/auth/refresh`, {
+      method: "POST",
+      headers: { "X-ODE-CSRF": "1" },
+    })
+    assert.equal(res.status, 503)
+    assert.equal(dbCalls, 0)
+  } finally {
+    await close()
+  }
+})
+
+test("concurrent requests share a single deduplicated initialization promise", async () => {
+  let dbCalls = 0
+  let redisCalls = 0
+  const { server } = createVercelServer({
+    dbConnect: async () => {
+      dbCalls += 1
+      await new Promise((r) => setTimeout(r, 25))
+    },
+    initCoordination: async () => {
+      redisCalls += 1
+      return { enabled: false }
+    },
+    requireRedis: false,
+  })
+  const { url, close } = await serveOnce(server)
+  try {
+    const [r1, r2, r3] = await Promise.all([
+      fetch(`${url}/auth/refresh`, { method: "POST" }),
+      fetch(`${url}/auth/refresh`, { method: "POST" }),
+      fetch(`${url}/auth/refresh`, { method: "POST" }),
+    ])
+    assert.equal(r1.status, 403)
+    assert.equal(r2.status, 403)
+    assert.equal(r3.status, 403)
+    assert.equal(dbCalls, 1)
+    assert.equal(redisCalls, 1)
   } finally {
     await close()
   }
@@ -171,7 +227,6 @@ test("connectDB reuses established connection and reconnects after disconnect wi
   }
 
   try {
-    // Initial connect: concurrent calls share one promise
     const [c1, c2] = await Promise.all([
       connectDB("mongodb://127.0.0.1:27017/test"),
       connectDB("mongodb://127.0.0.1:27017/test"),
@@ -180,17 +235,14 @@ test("connectDB reuses established connection and reconnects after disconnect wi
     assert.strictEqual(c2, mongoose.connection)
     assert.equal(calls, 1)
 
-    // Established connection is reused
     const c3 = await connectDB("mongodb://127.0.0.1:27017/test")
     assert.strictEqual(c3, mongoose.connection)
     assert.equal(calls, 1)
 
-    // Simulate disconnect: readyState drops and 'disconnected' event fires
     state = 0
     mongoose.connection.emit("disconnected")
     assert.equal(global.__odeMongoConnectPromise, null)
 
-    // Multiple simultaneous requests during reconnection share a single new connect attempt
     const [r1, r2, r3] = await Promise.all([
       connectDB("mongodb://127.0.0.1:27017/test"),
       connectDB("mongodb://127.0.0.1:27017/test"),
@@ -201,7 +253,6 @@ test("connectDB reuses established connection and reconnects after disconnect wi
     assert.strictEqual(r3, mongoose.connection)
     assert.equal(calls, 2)
 
-    // Resetting connection cache clears the cached promise
     global.__odeMongoConnectPromise = Promise.resolve(mongoose.connection)
     resetConnectionCache()
     assert.equal(global.__odeMongoConnectPromise, null)

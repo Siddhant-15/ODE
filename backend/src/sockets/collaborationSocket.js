@@ -42,8 +42,29 @@ module.exports = function collaborationSocket(server, { adapter } = {}) {
     // Documents may embed base64 images inside updates; keep headroom.
     maxHttpBufferSize: 10 * 1024 * 1024,
   })
-  const clustered = !!adapter
-  if (adapter) io.adapter(adapter)
+  let clustered = false
+  let clusterHandlersAttached = false
+  function attachClusterHandlers() {
+    if (clusterHandlersAttached) return
+    clusterHandlersAttached = true
+    io.on("ode:revalidate", (id, ack) => {
+      revalidateLocal(id).finally(() => typeof ack === "function" && ack())
+    })
+    io.on("ode:close", (id, ack) => {
+      closeLocal(id)
+      if (typeof ack === "function") ack()
+    })
+    io.on("ode:logout", (uid, ack) => {
+      endLocalSessions(uid)
+      if (typeof ack === "function") ack()
+    })
+  }
+  io.enableCluster = (nextAdapter) => {
+    if (nextAdapter) io.adapter(nextAdapter)
+    clustered = true
+    attachClusterHandlers()
+  }
+  if (adapter) io.enableCluster(adapter)
 
   // Per-socket rate buckets live here (not in socket.data) so socket.data stays plain JSON and can
   // be read from other instances via fetchSockets().
@@ -186,15 +207,6 @@ module.exports = function collaborationSocket(server, { adapter } = {}) {
       log.warn("cluster.ack_incomplete", { event, documentId: id, error: err })
     }
   }
-  if (clustered) {
-    io.on("ode:revalidate", (id, ack) => {
-      revalidateLocal(id).finally(() => typeof ack === "function" && ack())
-    })
-    io.on("ode:close", (id, ack) => {
-      closeLocal(id)
-      if (typeof ack === "function") ack()
-    })
-  }
 
   /**
    * Redis pub/sub is at-most-once: relays published while THIS instance's subscriber was down are gone for good. When the subscriber
@@ -222,7 +234,6 @@ module.exports = function collaborationSocket(server, { adapter } = {}) {
       socket.disconnect(true)
     }
   }
-  if (clustered) io.on("ode:logout", (uid, ack) => { endLocalSessions(uid); if (typeof ack === "function") ack() })
   /** Close the user's live sockets on every backend instance (their JWTs are already refused by tokenVersion). */
   io.endUserSessions = async (userId) => {
     endLocalSessions(userId)

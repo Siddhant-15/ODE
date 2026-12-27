@@ -47,10 +47,53 @@ function attachConnectionListeners() {
   })
 }
 
+const LOCAL_DEV_HOSTS = new Set(["localhost", "127.0.0.1"])
+
+function extractMongoHosts(uri) {
+  const withoutScheme = String(uri).replace(/^mongodb(\+srv)?:\/\//i, "")
+  const authority = withoutScheme.split(/[/?#]/, 1)[0] || ""
+  const hostPart = authority.includes("@") ? authority.slice(authority.lastIndexOf("@") + 1) : authority
+  if (!hostPart) return []
+  return hostPart
+    .split(",")
+    .map((entry) => entry.trim().toLowerCase())
+    .filter(Boolean)
+    .map((entry) => {
+      if (entry.startsWith("[")) {
+        const end = entry.indexOf("]")
+        return end > 0 ? entry.slice(1, end) : entry
+      }
+      return entry.split(":", 1)[0]
+    })
+}
+
+/**
+ * In development mode, refuse to connect to a non-local MongoDB URI unless
+ * ALLOW_REMOTE_DEV_DB=1 (or "true") is explicitly set. Never includes the URI
+ * or credentials in thrown errors.
+ */
+function assertSafeDatabaseUri(uri, env = process.env) {
+  if (String(env.NODE_ENV).toLowerCase() !== "development") return
+  const allowRemote = env.ALLOW_REMOTE_DEV_DB === "1" || String(env.ALLOW_REMOTE_DEV_DB).toLowerCase() === "true"
+  if (allowRemote) return
+
+  const isSrv = /^mongodb\+srv:\/\//i.test(String(uri))
+  const hosts = extractMongoHosts(uri)
+  const allLocal = !isSrv && hosts.length > 0 && hosts.every((h) => LOCAL_DEV_HOSTS.has(h))
+  if (!allLocal) {
+    throw new Error(
+      "Refusing to connect to a non-local MongoDB database in development mode. " +
+        "Use localhost or 127.0.0.1, or set ALLOW_REMOTE_DEV_DB=1 to explicitly permit a remote development database."
+    )
+  }
+}
+
 const connectDB = async (uri = process.env.MONGO_URI) => {
   if (!uri || typeof uri !== "string") {
     throw new Error("MONGO_URI is not configured")
   }
+
+  assertSafeDatabaseUri(uri, process.env)
 
   attachConnectionListeners()
 
@@ -94,3 +137,4 @@ function resetConnectionCache() {
 module.exports = connectDB
 module.exports.connectionOptions = connectionOptions
 module.exports.resetConnectionCache = resetConnectionCache
+module.exports.assertSafeDatabaseUri = assertSafeDatabaseUri
