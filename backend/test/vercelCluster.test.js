@@ -164,3 +164,39 @@ test("WebSocket upgrade succeeds after initialization succeeds", async () => {
     await close()
   }
 })
+
+test("/auth/nonce and /auth/refresh return bounded 503 when Redis is unavailable and recover after retry", async () => {
+  let redisAttempts = 0
+  const { server } = createVercelServer({
+    dbConnect: async () => {},
+    initCoordination: async () => {
+      redisAttempts += 1
+      if (redisAttempts <= 2) throw new Error("Redis (standalone) not reachable within 10000 ms")
+      return { enabled: false }
+    },
+    requireRedis: false,
+  })
+  const { url, close } = await serveOnce(server)
+  try {
+    const nonceRes = await fetch(`${url}/auth/nonce`, { method: "POST" })
+    assert.equal(nonceRes.status, 503)
+    const nonceBody = await nonceRes.json()
+    assert.deepEqual(nonceBody, { message: "Service temporarily unavailable" })
+
+    const refreshRes = await fetch(`${url}/auth/refresh`, { method: "POST" })
+    assert.equal(refreshRes.status, 503)
+    const refreshBody = await refreshRes.json()
+    assert.deepEqual(refreshBody, { message: "Service temporarily unavailable" })
+
+    // Third request retries and succeeds through ensureReady() (hits CSRF 403 guard instead of hanging)
+    const recovered = await fetch(`${url}/auth/refresh`, { method: "POST" })
+    assert.equal(recovered.status, 403)
+    assert.equal(redisAttempts, 3)
+
+    // GET /auth/nonce does not exist: returns prompt 404 once initialized
+    const getNonce = await fetch(`${url}/auth/nonce`, { method: "GET" })
+    assert.equal(getNonce.status, 404)
+  } finally {
+    await close()
+  }
+})

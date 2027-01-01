@@ -177,16 +177,63 @@ function trackClient(c, name, mode) {
   return c
 }
 
-/** node-redis clients against one standalone URL (unchanged from Phase 4). */
-async function connectStandalone(url) {
+function parseTimeoutMs(name, defaultValue, { allowZero = false } = {}) {
+  const raw = process.env[name]
+  if (raw === undefined || raw === "") return defaultValue
+  const n = Number(raw)
+  const valid = Number.isFinite(n) && (allowZero ? n >= 0 : n > 0)
+  if (!valid) {
+    const rule = allowZero ? "a non-negative finite number (0 disables)" : "a positive finite number"
+    throw new RedisConfigError(`${name} must be ${rule}`)
+  }
+  return n
+}
+
+function destroyClientQuietly(c) {
+  if (!c) return Promise.resolve()
+  try {
+    if (typeof c.destroy === "function") {
+      c.destroy()
+      return Promise.resolve()
+    }
+    if (typeof c.disconnect === "function") {
+      const r = c.disconnect()
+      return r && typeof r.catch === "function" ? r.catch(() => {}) : Promise.resolve()
+    }
+    if (typeof c.quit === "function") {
+      const r = c.quit()
+      return r && typeof r.catch === "function" ? r.catch(() => {}) : Promise.resolve()
+    }
+  } catch {
+    // ignore cleanup errors on failed clients
+  }
+  return Promise.resolve()
+}
+
+function cleanupClients(list) {
+  return Promise.allSettled(list.filter(Boolean).map(destroyClientQuietly))
+}
+
+/** node-redis clients against one standalone URL (unchanged from Phase 4, with finite connect timeout and cleanup). */
+async function connectStandalone(url, onCreated) {
   const { createClient } = require("redis")
-  const make = (name, extra = {}) => trackClient(createClient({ url, ...extra, socket: { reconnectStrategy: backoff } }), name, "standalone")
+  const connectTimeout = parseTimeoutMs("REDIS_CONNECT_TIMEOUT_MS", 5000, { allowZero: false })
+  const make = (name, extra = {}) =>
+    trackClient(
+      createClient({
+        url,
+        ...extra,
+        socket: { connectTimeout, reconnectStrategy: backoff },
+      }),
+      name,
+      "standalone"
+    )
   const pub = make("pub")
-  const sub = pub.duplicate()
-  sub.on("error", () => {})
+  const sub = trackClient(pub.duplicate(), "sub", "standalone")
   // The lock client must FAIL FAST while Redis is unreachable (no offline command queue): a lock that
   // silently waits for a reconnect, or falls back to "no lock", would be unsafe.
   const lock = make("lock", { disableOfflineQueue: true })
+  if (typeof onCreated === "function") onCreated([pub, sub, lock], null)
   await Promise.all([pub.connect(), sub.connect(), lock.connect()])
   return { pub, sub, lock, mode: "standalone" }
 }
@@ -196,19 +243,31 @@ async function connectStandalone(url) {
  * flight (its failover detector does exactly that when "+switch-master" arrives while the client is still re-resolving the
  * primary after the old one died). An ended client never recovers by itself, so coordination would be lost until a restart.
  * Supervise: any client that ends while we are not shutting down is connected again, with back-off, until it is ready.
+ * Returns a stop() function to cancel any pending retry timer and prevent further reconnects on failed startup cleanup.
  */
 function supervise(c, name) {
   let attempts = 0
+  let stopped = false
+  let pendingTimer = null
   c.on("ready", () => { attempts = 0 })
   c.on("end", () => {
-    if (closed) return
+    if (closed || stopped || pendingTimer) return
     const delay = backoff(++attempts)
     metrics.inc("redis_client_restarts_total")
     log.warn("redis.client_ended", { client: name, mode: "sentinel", retryInMs: delay })
-    const timer = setTimeout(() => { if (!closed) c.connect().catch(() => {}) }, delay)
-    if (timer.unref) timer.unref()
+    pendingTimer = setTimeout(() => {
+      pendingTimer = null
+      if (!closed && !stopped) c.connect().catch(() => {})
+    }, delay)
+    if (pendingTimer.unref) pendingTimer.unref()
   })
-  return c
+  return () => {
+    stopped = true
+    if (pendingTimer) {
+      clearTimeout(pendingTimer)
+      pendingTimer = null
+    }
+  }
 }
 
 /**
@@ -217,8 +276,9 @@ function supervise(c, name) {
  *  - failoverDetector: the client subscribes to the Sentinels' +switch-master and reconnects to the new primary;
  *  - the lock client has no offline queue and at most one retry: while no primary is known, lock operations FAIL.
  */
-async function connectSentinel(cfg) {
+async function connectSentinel(cfg, onCreated) {
   const Redis = require("ioredis")
+  const connectTimeout = parseTimeoutMs("REDIS_CONNECT_TIMEOUT_MS", 5000, { allowZero: false })
   const base = {
     sentinels: cfg.sentinels,
     name: cfg.name,
@@ -230,7 +290,7 @@ async function connectSentinel(cfg) {
     failoverDetector: true,
     sentinelRetryStrategy: backoff,
     retryStrategy: backoff,
-    connectTimeout: 3000,
+    connectTimeout,
     lazyConnect: true,
   }
   const pub = trackClient(new Redis({ ...base, maxRetriesPerRequest: null }), "pub", "sentinel")
@@ -238,9 +298,15 @@ async function connectSentinel(cfg) {
   sub.on("error", (err) => log.warn("redis.error", { client: "sub", mode: "sentinel", error: err }))
   for (const ev of ["ready", "reconnecting", "close", "end"]) sub.on(ev, () => log.info("redis.sub_state", { state: ev, status: sub.status }))
   const rawLock = trackClient(new Redis({ ...base, enableOfflineQueue: false, maxRetriesPerRequest: 1 }), "lock", "sentinel")
-  supervise(pub, "pub")
-  supervise(sub, "sub")
-  supervise(rawLock, "lock")
+  const stopPub = supervise(pub, "pub")
+  const stopSub = supervise(sub, "sub")
+  const stopLock = supervise(rawLock, "lock")
+  const stopSupervisors = () => {
+    stopPub()
+    stopSub()
+    stopLock()
+  }
+  if (typeof onCreated === "function") onCreated([pub, sub, rawLock], stopSupervisors)
   await Promise.all([pub.connect(), sub.connect(), rawLock.connect()])
   // Same four calls the lock code uses on a node-redis client.
   const lock = {
@@ -256,22 +322,45 @@ async function connectSentinel(cfg) {
 /**
  * Connect Redis when configured (see resolveConfig). Idempotent. Returns { enabled, pub, sub } for the socket.io adapter.
  * With Redis configured the promise only resolves once a primary is reachable: an instance without its coordination service
- * never starts accepting traffic (REDIS_STARTUP_TIMEOUT_MS > 0 turns an endless wait into a startup error).
+ * never starts accepting traffic (REDIS_STARTUP_TIMEOUT_MS > 0 turns an endless wait into a startup error; 0 disables it).
  */
 async function init(input) {
   const cfg = resolveConfig(input)
   if (redis || !cfg) return { enabled: !!redis, ...(redis || {}) }
   closed = false
-  const limit = Number(process.env.REDIS_STARTUP_TIMEOUT_MS || 0)
-  const connecting = cfg.mode === "sentinel" ? connectSentinel(cfg) : connectStandalone(cfg.url)
+  const defaultLimit = process.env.NODE_ENV === "production" ? 10000 : 0
+  const limit = parseTimeoutMs("REDIS_STARTUP_TIMEOUT_MS", defaultLimit, { allowZero: true })
+  let created = []
+  let stopSupervisors = null
+  let cleaned = false
+  const onCreated = (list, stopper) => {
+    created = list
+    stopSupervisors = stopper
+  }
+  const cleanupOnce = async () => {
+    if (cleaned) return
+    cleaned = true
+    if (typeof stopSupervisors === "function") stopSupervisors()
+    await cleanupClients(created)
+    created = []
+    stopSupervisors = null
+  }
+  const connecting = cfg.mode === "sentinel" ? connectSentinel(cfg, onCreated) : connectStandalone(cfg.url, onCreated)
   let clients
-  if (limit > 0) {
-    let timer
-    clients = await Promise.race([
-      connecting,
-      new Promise((_, rej) => (timer = setTimeout(() => rej(new Error(`Redis (${cfg.mode}) not reachable within ${limit} ms`)), limit))),
-    ]).finally(() => clearTimeout(timer))
-  } else clients = await connecting
+  try {
+    if (limit > 0) {
+      let timer
+      clients = await Promise.race([
+        connecting,
+        new Promise((_, rej) => (timer = setTimeout(() => rej(new Error(`Redis (${cfg.mode}) not reachable within ${limit} ms`)), limit))),
+      ]).finally(() => clearTimeout(timer))
+    } else clients = await connecting
+  } catch (err) {
+    // Prevent timed-out or failed clients from retrying indefinitely in the background.
+    await cleanupOnce()
+    connecting.catch(() => {})
+    throw err
+  }
   const { pub, sub, lock, mode } = clients
   redis = { pub, sub, lock, mode }
   lockContext.setEnforcing(true)
