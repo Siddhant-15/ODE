@@ -43,19 +43,54 @@ const limiter = ({ windowMs, limit }, what, skip) =>
     message: { message: `Too many ${what} requests. Please wait a moment and try again.` },
   })
 
-/** Default dependency checks for /ready. Each returns true/false and never throws. */
+const DEFAULT_MONGO_READY_PING_MS = 1500
+const MAX_MONGO_READY_PING_MS = 30000
+
+function mongoReadyPingMs(env = process.env) {
+  const raw = env.MONGO_READY_PING_MS
+  if (raw === undefined || raw === "") return DEFAULT_MONGO_READY_PING_MS
+  const n = Number(raw)
+  if (!Number.isFinite(n) || !Number.isInteger(n) || n <= 0 || n > MAX_MONGO_READY_PING_MS) {
+    return DEFAULT_MONGO_READY_PING_MS
+  }
+  return n
+}
+
+async function checkMongoReadiness({ mongooseRef = require("mongoose"), timeoutMs = mongoReadyPingMs() } = {}) {
+  try {
+    if (!mongooseRef || !mongooseRef.connection || mongooseRef.connection.readyState !== 1) {
+      return { ok: false, state: "not-connected" }
+    }
+    let timer = null
+    let timedOut = false
+    const pingPromise = Promise.resolve().then(() => mongooseRef.connection.db.admin().ping())
+    pingPromise.catch(() => {})
+    try {
+      await Promise.race([
+        pingPromise,
+        new Promise((_, rej) => {
+          timer = setTimeout(() => {
+            timedOut = true
+            rej(new Error("ping-timeout"))
+          }, timeoutMs)
+          if (timer.unref) timer.unref()
+        }),
+      ])
+      return { ok: true, state: "connected" }
+    } catch {
+      return { ok: false, state: timedOut ? "ping-timeout" : "ping-error" }
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
+  } catch {
+    return { ok: false, state: "ping-error" }
+  }
+}
+
+/** Default dependency checks for /ready. Each returns true/false (or { ok, state }) and never throws. */
 function defaultChecks() {
   return {
-    mongo: async () => {
-      try {
-        const mongoose = require("mongoose")
-        if (mongoose.connection.readyState !== 1) return false
-        await Promise.race([mongoose.connection.db.admin().ping(), new Promise((_, rej) => setTimeout(() => rej(new Error("timeout")), 1500))])
-        return true
-      } catch {
-        return false
-      }
-    },
+    mongo: async () => checkMongoReadiness(),
     redis: async () => {
       const r = await coordination.ping()
       return r.configured ? r.ok : null // null = not configured (single-instance mode)
@@ -99,12 +134,21 @@ function createApp({ limits: overrides = {}, checks: checkOverrides = {} } = {})
 
   // Readiness: safe to receive traffic? (MongoDB reachable, Redis reachable when configured, not shutting down.)
   app.get("/ready", async (_req, res) => {
-    const [mongo, redis] = await Promise.all([checks.mongo(), checks.redis()])
-    const ready = !state.shuttingDown && mongo === true && redis !== false
+    const [mongoResult, redis] = await Promise.all([checks.mongo(), checks.redis()])
+    const mongoOk = typeof mongoResult === "object" && mongoResult !== null ? mongoResult.ok === true : mongoResult === true
+    const mongoState =
+      typeof mongoResult === "object" && mongoResult !== null && typeof mongoResult.state === "string"
+        ? mongoResult.state
+        : mongoOk
+          ? "connected"
+          : "not-connected"
+    if (!mongoOk) log.warn("ready.mongo_down", { mongoState })
+    const ready = !state.shuttingDown && mongoOk && redis !== false
     res.status(ready ? 200 : 503).json({
       ready,
       shuttingDown: state.shuttingDown,
-      mongo: mongo ? "up" : "down",
+      mongo: mongoOk ? "up" : "down",
+      mongoState,
       redis: redis === null ? "not-configured" : redis ? "up" : "down",
       // How cross-instance coordination is provided: "single-instance" (none), "standalone" or "sentinel". When it is
       // "sentinel" and redis is "down", no primary can be reached right now: locked operations fail closed.
@@ -240,7 +284,7 @@ async function startServer({ port = process.env.PORT || 3000 } = {}) {
   return { server, io, shutdown }
 }
 
-module.exports = { createApp, createHttpServer, startServer, state }
+module.exports = { createApp, createHttpServer, startServer, state, mongoReadyPingMs, checkMongoReadiness }
 
 if (require.main === module) {
   if (!process.env.JWT_SECRET) {
